@@ -1,9 +1,17 @@
-import { render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import AgreementDetail from './AgreementDetail'
 import { ThemeProvider } from '../context/ThemeContext'
 import { WalletProvider } from '../context/WalletContext'
 import type { Agreement } from '../lib/soroban'
+
+const rotateResolverMock = vi.fn()
+
+vi.mock('../hooks/useMilestoneActions', () => ({
+  useMilestoneActions: () => ({
+    rotateResolver: rotateResolverMock,
+  }),
+}))
 
 const mockAgreement: Agreement = {
   agreement_id: 'a'.repeat(64),
@@ -93,5 +101,44 @@ describe('<AgreementDetail />', () => {
     renderAgreementDetail(mockAgreement)
     expect(screen.queryByTestId('agreement-total-amount')).not.toBeInTheDocument()
     expect(screen.getByText('1000')).toBeInTheDocument()
+  })
+
+  // --- rotate_resolver (#790) ---
+
+  beforeEach(() => {
+    rotateResolverMock.mockReset()
+  })
+
+  it('renders the Replace resolver action', () => {
+    renderAgreementDetail(mockAgreement)
+
+    expect(screen.getByRole('button', { name: /replace resolver/i })).toBeInTheDocument()
+  })
+
+  it('prompts for a new resolver address and invokes the rotation flow', async () => {
+    rotateResolverMock.mockResolvedValue(undefined)
+    const newResolver = 'G'.padEnd(56, 'B')
+
+    renderAgreementDetail(mockAgreement)
+
+    fireEvent.click(screen.getByRole('button', { name: /replace resolver/i }))
+
+    const input = await screen.findByLabelText(/new resolver/i)
+    fireEvent.change(input, { target: { value: newResolver } })
+    fireEvent.click(screen.getByRole('button', { name: /confirm|rotate/i }))
+
+    await waitFor(() => {
+      expect(rotateResolverMock).toHaveBeenCalledWith(newResolver)
+    })
+  })
+
+  it('does not invoke the rotation flow when the address is empty', async () => {
+    renderAgreementDetail(mockAgreement)
+
+    fireEvent.click(screen.getByRole('button', { name: /replace resolver/i }))
+    await screen.findByLabelText(/new resolver/i)
+    fireEvent.click(screen.getByRole('button', { name: /confirm|rotate/i }))
+
+    expect(rotateResolverMock).not.toHaveBeenCalled()
   })
 })

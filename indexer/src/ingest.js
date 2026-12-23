@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { decodeBytesHex, decodeSymbol } from './scval.js'
+import { decodeBytesHex, decodeSymbol, decodeAgreementParties } from './scval.js'
 
 const PAGE_LIMIT = 100
 const RPC_TIMEOUT_MS = 30_000
@@ -21,19 +21,42 @@ async function rpcCall(rpcUrl, method, params) {
   return json.result
 }
 
-function normalize(raw, contractId) {
+const AGREEMENT_CREATED_TYPES = new Set(['trls_crte', 'created'])
+
+function normalize(raw, contractId, log = console) {
   const topic = Array.isArray(raw.topic) ? raw.topic : []
-  return {
+  const eventType = topic[0] ? decodeSymbol(topic[0]) : null
+  const valueXdr = raw.value?.xdr ?? raw.value ?? null
+  const event = {
     id: raw.id ?? raw.pagingToken,
     ledger: raw.ledger,
     ledgerClosedAt: raw.ledgerClosedAt,
     txHash: raw.txHash,
     contractId: raw.contractId ?? contractId,
-    eventType: topic[0] ? decodeSymbol(topic[0]) : null,
+    eventType,
     agreementId: topic[1] ? decodeBytesHex(topic[1]) : null,
     topic,
-    valueXdr: raw.value?.xdr ?? raw.value ?? null,
+    valueXdr,
   }
+
+  if (eventType && AGREEMENT_CREATED_TYPES.has(eventType) && valueXdr) {
+    try {
+      const parties = decodeAgreementParties(valueXdr)
+      if (parties) {
+        event.payer = parties.payer ?? null
+        event.payee = parties.payee ?? null
+      }
+    } catch (err) {
+      // Malformed payloads must never break ingestion; index the event
+      // without party addresses and keep going.
+      log.warn(
+        `[indexer] failed to decode parties for event ${event.id ?? '(unknown)'}:`,
+        err instanceof Error ? err.message : String(err),
+      )
+    }
+  }
+
+  return event
 }
 
 /** The event as the frontend expects it — the RPC `getEvents` shape. */
@@ -96,7 +119,7 @@ export class Ingester extends EventEmitter {
       // Drain every available page so a long outage catches up in one cycle.
       for (;;) {
         const page = await this.fetchPage()
-        const normalized = page.events.map((raw) => normalize(raw, this.contractId))
+        const normalized = page.events.map((raw) => normalize(raw, this.contractId, this.log))
         const inserted = this.store.insertMany(normalized)
         if (inserted.length > 0) {
           pending = pending.concat(inserted)

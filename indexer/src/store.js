@@ -31,6 +31,12 @@ export class EventStore {
       );
       CREATE INDEX IF NOT EXISTS events_agreement ON events (agreement_id, ledger);
       CREATE INDEX IF NOT EXISTS events_type ON events (event_type);
+      CREATE TABLE IF NOT EXISTS agreement_parties (
+        address      TEXT NOT NULL,
+        agreement_id TEXT NOT NULL,
+        PRIMARY KEY (address, agreement_id)
+      );
+      CREATE INDEX IF NOT EXISTS agreement_parties_address ON agreement_parties (address);
       CREATE TABLE IF NOT EXISTS meta (
         key   TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -42,6 +48,9 @@ export class EventStore {
         (id, ledger, ledger_closed_at, tx_hash, contract_id, event_type, agreement_id, topic_json, value_xdr)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
+    this.insertPartyStmt = this.db.prepare(
+      'INSERT OR IGNORE INTO agreement_parties (address, agreement_id) VALUES (?, ?)',
+    )
     this.getMetaStmt = this.db.prepare('SELECT value FROM meta WHERE key = ?')
     this.setMetaStmt = this.db.prepare(
       'INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
@@ -65,7 +74,18 @@ export class EventStore {
           JSON.stringify(e.topic ?? []),
           e.valueXdr ?? null,
         )
-        if (changes > 0) inserted.push(e)
+        if (changes > 0) {
+          inserted.push(e)
+          if (
+            e.agreementId &&
+            CREATED_SYMBOLS.includes(e.eventType) &&
+            (e.payer || e.payee)
+          ) {
+            for (const address of [e.payer, e.payee]) {
+              if (address) this.insertPartyStmt.run(address, e.agreementId)
+            }
+          }
+        }
       }
       this.db.exec('COMMIT')
     } catch (err) {
@@ -87,6 +107,24 @@ export class EventStore {
           .prepare('SELECT * FROM events WHERE agreement_id = ? ORDER BY ledger DESC, id DESC LIMIT ?')
           .all(agreementId, limit)
     return rows.map(toRpcShape)
+  }
+
+  /** Agreement IDs for one party address, newest first. */
+  agreementsForAddress(address) {
+    const rows = this.db
+      .prepare(
+        `SELECT ap.agreement_id AS agreement_id
+           FROM agreement_parties ap
+           LEFT JOIN (
+             SELECT agreement_id, MAX(ledger) AS latest_ledger
+               FROM events
+              GROUP BY agreement_id
+           ) ev ON ev.agreement_id = ap.agreement_id
+          WHERE ap.address = ?
+          ORDER BY ev.latest_ledger DESC, ap.agreement_id DESC`,
+      )
+      .all(address)
+    return rows.map((r) => r.agreement_id)
   }
 
   stats() {
@@ -117,7 +155,7 @@ export class EventStore {
  * same code path.
  */
 export function toRpcShape(row) {
-  return {
+  const shape = {
     id: row.id,
     ledger: row.ledger,
     ledgerClosedAt: row.ledger_closed_at,
@@ -126,4 +164,7 @@ export function toRpcShape(row) {
     topic: JSON.parse(row.topic_json),
     value: { xdr: row.value_xdr },
   }
+  if (row.payer != null) shape.payer = row.payer
+  if (row.payee != null) shape.payee = row.payee
+  return shape
 }
