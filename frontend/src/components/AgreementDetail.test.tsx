@@ -73,6 +73,13 @@ describe('<AgreementDetail />', () => {
     expect(agreementIdElement || screen.getByText(/agreement/i)).toBeInTheDocument()
   })
 
+  it('does not render the agreement ID as a link', () => {
+    renderAgreementDetail(mockAgreement)
+
+    const agreementIdElement = screen.getByText(mockAgreement.agreement_id.slice(0, 8))
+    expect(agreementIdElement.closest('a')).toBeNull()
+  })
+
   // --- get_total_amount display (#492) ---
 
   it('shows the on-chain total amount next to the milestone list', () => {
